@@ -6393,7 +6393,18 @@ App.prototype.init = async function () {
       );
 
     }
+    
+/* Restore application visibility after hydration */
 
+$$(this.root, '[data-app-loading]')
+  .forEach(function (el) {
+    el.hidden = true;
+    el.classList.add('app_hidden');
+  });
+
+this.form.classList.remove('app_hidden');
+this.form.hidden = false;
+  
     console.info(
 
       '[TFApplication] v2.2.0 initialized'
