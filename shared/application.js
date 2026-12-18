@@ -20,13 +20,66 @@ const academyKeys=['academy',...Array.from({length:3},(_,i)=>i+1).flatMap(i=>['a
 for(const [k,v] of Object.entries(m.multiselectFields)){const x=d.multiselect?.[k];if(!x||eq(x,initial.multiselect?.[k]))continue;const ms=window.TFMultiselect.get(k);if(!ms)throw Error('Missing multiselect '+k);p[v.selected]=[...new Set([...n.array(x.names),...ms.getValue().unavailable])];p[v.suggested]=n.array(x.suggested);}
 const result=await s.save(p);if(result.success!==true)throw Error('Save not confirmed');capture(d);return result;}
 async function upload(file,photo){const user=await window.Outseta.getUser(),token=await window.Outseta.getAccessToken();if(!user?.Uid||user.Uid!==window.TFAuth.getUser()?.Uid||!token)throw Error('Session unavailable');const info=photo?{MakeFilenameUnique:true,PublicReadable:true}:{EntityType:'Person',EntityUid:user.Uid,DocumentType:'attachment',Name:file.name,PublicReadable:false,MakeFilenameUnique:true};const body=new FormData();body.append('documentInfo',JSON.stringify(info));body.append('file',file);const r=await fetch('https://bio-energetics-gmbh.outseta.com/api/v1/documents',{method:'POST',headers:{Authorization:'Bearer '+token},body});if(!r.ok)throw Error('Upload failed '+r.status);const d=await r.json();if(photo){if(!d.S3Url)throw Error('Missing photo URL');const saved=await deps().s.save({ProfileImageS3Url:d.S3Url});if(saved?.success!==true)throw Error('Photo save not confirmed');}else if(!d.Uid||d.PublicReadable!==false)throw Error('Attachment not confirmed');return d;}
-window.TFApplicationAdapter=Object.freeze({version:'1.3.0',local:false,load,capture,save,uploadPhoto:f=>upload(f,true),removePhoto:async()=>{const r=await deps().s.save({ProfileImageS3Url:''});if(r?.success!==true)throw Error('Photo removal not confirmed');return r;},uploadDocument:f=>upload(f,false),submit:async()=>{throw Error('Submission backend not connected');}});
+// The webhook URL is public configuration, never an Outseta administrative key.
+function submitUrl(){
+  const raw=window.TFApplicationConfig?.submitUrl;
+  if(typeof raw!=='string'||!raw.trim())return null;
+  try{
+    const url=new URL(raw.trim());
+    if(url.protocol!=='https:'||url.hostname!=='hook.eu1.make.com'||url.port||url.username||url.password||url.search||url.hash||!/^\/[A-Za-z0-9_-]+$/.test(url.pathname))return null;
+    return url.href;
+  }catch(e){return null;}
+}
+function submissionError(code,status){
+  const error=new Error(code);
+  error.code=code;error.status=status||0;
+  return error;
+}
+function deadline(promise,ms){
+  let timer;
+  return Promise.race([Promise.resolve(promise),new Promise((resolve,reject)=>{timer=setTimeout(()=>reject(submissionError('unauthorized')),ms);})]).finally(()=>clearTimeout(timer));
+}
+async function submit(payload){
+  const url=submitUrl();
+  if(!url)throw submissionError('not_configured');
+  if(payload?.legal?.agbAccepted!==true)throw submissionError('terms_required');
+  if(navigator.onLine===false)throw submissionError('offline');
+  const auth=window.TFAuth;
+  const current=await deadline(auth.ready,10000);
+  if(!current?.Uid||auth.getState()!=='ready')throw submissionError('unauthorized',401);
+  const user=await deadline(window.Outseta.getUser(),10000);
+  const token=await deadline(window.Outseta.getAccessToken(),10000);
+  if(!user?.Uid||user.Uid!==current.Uid||!token)throw submissionError('unauthorized',401);
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),45000);
+  try{
+    const response=await fetch(url,{
+      method:'POST',
+      headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},
+      credentials:'omit',
+      redirect:'error',
+      signal:controller.signal,
+      body:JSON.stringify({action:'submit_application',termsAccepted:true,requestId:crypto.randomUUID()})
+    });
+    let result=null;
+    try{result=await response.json();}catch(e){}
+    if(!response.ok)throw submissionError('http_error',response.status);
+    if(result?.success!==true||result.authenticated!==true||result.submitted!==true||result.application_status!=='Submitted'||result.redirect!=='/dashboard'){
+      throw submissionError('not_confirmed',response.status);
+    }
+    return result;
+  }catch(error){
+    if(error.code)throw error;
+    throw submissionError(navigator.onLine===false?'offline':'not_confirmed');
+  }finally{clearTimeout(timer);}
+}
+window.TFApplicationAdapter=Object.freeze({version:'1.4.0',local:false,load,capture,save,uploadPhoto:f=>upload(f,true),removePhoto:async()=>{const r=await deps().s.save({ProfileImageS3Url:''});if(r?.success!==true)throw Error('Photo removal not confirmed');return r;},uploadDocument:f=>upload(f,false),canSubmit:()=>!!submitUrl(),submit});
 })();
 /*
-* TF Application v2.2.1 – multistep controller for /application.
+* TF Application v2.3.0 – multistep controller for /application.
 * Markup contract: data-app-* attributes (see README in the Webflow component description).
 * Storage goes through window.TFApplicationAdapter (load/save/submit[/uploadPhoto/uploadDocument]).
-* Outseta adapter required; submission disabled until backend connected.
+* Outseta adapter required; verified Make submission with a configured webhook.
 */
 (function () {
 'use strict';
@@ -80,6 +133,7 @@ this.photo = null; this.photoBusy = false;
 this.docs = [];
 this.saveTimer = null;
 this.dirty = false; this.loaded = false; this.revision = 0; this.savedRevision = 0; this.pending = null; this.navigating = false;
+this.submitting = false; this.submitted = false; this.submissionUnconfirmed = false;
 this.steps = {};
 for (var i = 1; i <= STEPS; i++) this.steps[i] = $(form, '[data-app-step="' + i + '"]');
 }
@@ -220,12 +274,12 @@ if (h) { h.setAttribute('tabindex', '-1'); setTimeout(function () { h.focus({ pr
 }
 };
 App.prototype.navigate = async function (target, validate) {
-if (!this.loaded || this.navigating || this.submitting) return;
+if (!this.loaded || this.navigating || this.submitting || this.submitted || this.submissionUnconfirmed) return;
   if(this.photoBusy||this.docs.some(d=>d.status==='uploading')){this.banner('Bitte warte, bis der Upload abgeschlossen ist.');return;}
 if (validate) { var errs=this.validateStep(this.step,true); if(errs.length){this.focusFirstError(errs);this.renderStepper();return;} }
 this.navigating=true;
 try { if(await this.save(true)) { if (!validate || !this.validateStep(this.step,true).length) this.show(target); } }
-finally { this.navigating=false; }
+finally { this.navigating=false; this.updateSubmit(); }
 };
 App.prototype.next=function(){return this.navigate(this.returnToReview?STEPS:this.step+1,true);};
 App.prototype.back=function(){return this.navigate(this.step-1,false);};
@@ -284,11 +338,15 @@ return all;
 App.prototype.updateSubmit = function () {
 var submit = $(this.form, '[data-app-action="submit"]');
 if (!submit) return;
-var ok = !this.allErrors().length && !this.validateStep(STEPS, false).length;
-submit.disabled = true;
+var agb = $(this.form, '[name="bestaetigung_agb"]');
+var ok = !!(agb && agb.checked) && !this.allErrors().length && !this.validateStep(STEPS, false).length;
+submit.disabled = !this.loaded || !ok || !this.adapter.canSubmit?.() || this.submitting || this.submitted || this.submissionUnconfirmed || this.navigating || this.photoBusy || this.docs.some(d=>d.status==='uploading');
 submit.setAttribute('aria-disabled', submit.disabled ? 'true' : 'false');
 submit.style.opacity = submit.disabled ? '0.5' : '';
 submit.style.cursor = submit.disabled ? 'not-allowed' : '';
+submit.setAttribute('aria-busy', this.submitting ? 'true' : 'false');
+var label = $(submit, '[data-app-label]') || submit;
+txt(label, this.submitted ? 'Bewerbung eingereicht' : this.submissionUnconfirmed ? 'Bitte Seite neu laden' : this.submitting ? 'Bewerbung wird eingereicht …' : 'Bewerbung einreichen');
 };
 var SECTION_TITLES = { 1: 'Persönliche Angaben', 2: 'Praxis & Kontakt', 3: 'Fachrichtungen & Schwerpunkte', 4: 'Qualifikationen & Erfahrung', 5: 'Arbeitsweise & Patienten' };
 App.prototype.labelFor = function (el) {
@@ -393,7 +451,7 @@ savedAt: new Date().toISOString()
 };
 };
 App.prototype.save = async function(force) {
-if(!this.loaded)return false;
+if(!this.loaded||this.submitted||this.submissionUnconfirmed)return false;
 clearTimeout(this.saveTimer);
 if(this.pending){var previous=await this.pending;if(!previous)return false;return this.save(force);}
 if(!this.dirty)return true;
@@ -409,8 +467,8 @@ var ok=await task;
 if(ok&&this.dirty){if(force)return this.save(true);this.armSave();}
 return ok;
 };
-App.prototype.armSave=function(){var self=this;clearTimeout(this.saveTimer);if(navigator.onLine===false){this.setSave('offline');return;}this.saveTimer=setTimeout(function(){self.save(false);},AUTOSAVE_MS);};
-App.prototype.scheduleSave=function(){if(!this.loaded)return;this.revision++;this.dirty=true;this.setSave('dirty');this.renderStepper();this.armSave();};
+App.prototype.armSave=function(){var self=this;clearTimeout(this.saveTimer);if(this.submitting||this.submitted||this.submissionUnconfirmed)return;if(navigator.onLine===false){this.setSave('offline');return;}this.saveTimer=setTimeout(function(){self.save(false);},AUTOSAVE_MS);};
+App.prototype.scheduleSave=function(){if(!this.loaded||this.submitted||this.submissionUnconfirmed)return;this.revision++;this.dirty=true;this.setSave('dirty');this.renderStepper();this.armSave();};
 App.prototype.storeNavigation=function(){if(!this.navKey)return;try{sessionStorage.setItem(this.navKey,JSON.stringify({step:this.step,furthest:this.furthest,visited:Object.keys(this.visited).map(Number)}));}catch(e){}};
 App.prototype.restoreNavigation=function(){var user=window.TFAuth.getUser();this.navKey='tf:application:nav:v1:'+user.Uid;var saved=null;try{saved=JSON.parse(sessionStorage.getItem(this.navKey));}catch(e){};if(!saved)return 1;var valid=function(n){return Number.isInteger(n)&&n>=1&&n<=STEPS;};this.furthest=valid(saved.furthest)?saved.furthest:1;(Array.isArray(saved.visited)?saved.visited:[]).filter(valid).forEach(n=>{this.visited[n]=true;});return valid(saved.step)&&saved.step<=this.furthest?saved.step:1;};
 App.prototype.reorderMultiselect=function(){var self=this;window.TFMultiselect.all().forEach(function(ms){if(!self.form.contains(ms.root))return;var e=ms.el,w=e.wrap;if(!w||!w.parentNode)return;[e.chips,e.count,e.proposals].forEach(function(node){if(node&&node.parentNode===w.parentNode)w.parentNode.insertBefore(node,w);});});};
@@ -418,7 +476,91 @@ App.prototype.banner = function (msg) {
 var b = $(this.root, '[data-app-banner]'); if (!b) return;
 txt($(b, '[data-app-banner-text]') || b, msg); cls(b, 'is--visible', !!msg);
 };
-App.prototype.submit=function(){this.banner('Das Einreichen der Bewerbung ist derzeit noch nicht verfügbar.');};
+App.prototype.submit = async function () {
+  if (!this.loaded || this.submitting || this.submitted || this.submissionUnconfirmed || this.navigating || this.step !== STEPS) return;
+  if (!this.adapter.canSubmit?.()) {
+    this.banner('Das Einreichen der Bewerbung ist derzeit nicht verfügbar.');
+    return;
+  }
+  var errors = this.allErrors().concat(this.validateStep(STEPS, false));
+  if (errors.length) {
+    this.show(errors[0].step);
+    this.focusFirstError(this.validateStep(errors[0].step, true));
+    return;
+  }
+  var agb = $(this.form, '[name="bestaetigung_agb"]');
+  if (!agb || !agb.checked) {
+    this.banner(MESSAGES.confirm);
+    if (agb) agb.focus();
+    return;
+  }
+  if (this.photoBusy || this.docs.some(d=>d.status==='uploading')) {
+    this.banner('Bitte warte, bis der Upload abgeschlossen ist.');
+    return;
+  }
+  if (navigator.onLine === false) {
+    this.banner('Keine Internetverbindung. Bitte versuche es erneut, sobald du wieder online bist.');
+    return;
+  }
+
+  // Keep the draft and all user controls stable until the server answers.
+  this.submitting = true;
+  clearTimeout(this.saveTimer);
+  this.banner('');
+  this.form.inert = true;
+  this.updateSubmit();
+  var message = '';
+  try {
+    if (!(await this.save(true))) {
+      message = 'Deine Änderungen konnten nicht gespeichert werden. Bitte versuche es erneut.';
+      return;
+    }
+    await window.TFOutsetaService.flush();
+    // Verify the form again after the pending save completed.
+    if (this.allErrors().length || this.validateStep(STEPS, false).length || !agb.checked) {
+      message = 'Bitte überprüfe deine Angaben und bestätige die AGB.';
+      return;
+    }
+    var result = await this.adapter.submit(this.payload());
+    if (result?.success !== true || result.authenticated !== true || result.submitted !== true || result.application_status !== 'Submitted' || result.redirect !== '/dashboard') {
+      this.submissionUnconfirmed = true;
+      message = 'Das Einreichen konnte nicht bestätigt werden. Bitte lade die Seite neu, um den Status zu prüfen.';
+      return;
+    }
+    this.submitted = true;
+    clearTimeout(this.saveTimer);
+    this.dirty = false;
+    try { if (this.navKey) sessionStorage.removeItem(this.navKey); } catch (e) {}
+    this.updateSubmit();
+    // Fixed same-origin route; the existing Auth Guard checks the status on arrival.
+    window.location.replace('/dashboard');
+  } catch (e) {
+    if (e.code === 'unauthorized' || e.status === 401 || e.status === 403) {
+      message = 'Deine Sitzung konnte nicht bestätigt werden. Bitte melde dich erneut an.';
+    } else if (e.status === 409) {
+      this.submissionUnconfirmed = true;
+      message = 'Dein Bewerbungsstatus hat sich möglicherweise geändert. Bitte lade die Seite neu, um ihn zu prüfen.';
+    } else if (e.status === 400 || e.code === 'terms_required') {
+      message = 'Bitte überprüfe deine Angaben und bestätige die AGB.';
+    } else {
+      this.submissionUnconfirmed = true;
+      message = 'Das Einreichen konnte nicht bestätigt werden. Bitte lade die Seite neu, um den Status zu prüfen.';
+    }
+    console.warn('[TFApplication] submission not confirmed', e.code || 'unknown', e.status || 0);
+  } finally {
+    this.submitting = false;
+    if (!this.submitted) {
+      this.form.inert = this.submissionUnconfirmed;
+      this.updateSubmit();
+      if (message) {
+        this.banner(message);
+        var banner = $(this.root, '[data-app-banner]');
+        if (banner) banner.scrollIntoView({ behavior:'smooth', block:'center' });
+      }
+      if (this.dirty && navigator.onLine !== false) this.armSave();
+    }
+  }
+};
 App.prototype.syncConditional = function () {
 var self = this;
 $$(this.form, '[data-app-show-when]').forEach(function (box) {
@@ -467,10 +609,10 @@ txt(lbl, this.photo ? 'Foto austauschen' : 'Foto hochladen');
 if (status) { status.hidden = !msg; txt(status, msg || ''); cls(status, 'app_error', state === 'error'); cls(status, 'is--visible', state === 'error'); }
 };
 App.prototype.handlePhoto = async function(file){
- if(!file||!this.loaded||this.photoBusy)return; if(!['image/jpeg','image/png'].includes(file.type)||file.size>Math.min(Number(this.form.getAttribute('data-app-photo-max'))||2097152,2097152)){this.setPhotoState('error','Bitte wähle JPG oder PNG (max. 2 MB).');return;}
- this.photoBusy=true;this.setPhotoState('uploading','Foto wird hochgeladen …');try{const d=await this.adapter.uploadPhoto(file);this.photo={name:file.name,url:d.S3Url,uploaded:true};this.setPhotoState('ok','Foto gespeichert');}catch(e){this.setPhotoState('error','Das Foto konnte nicht gespeichert werden.');}finally{this.photoBusy=false;}
+ if(!file||!this.loaded||this.photoBusy||this.submitting||this.submitted||this.submissionUnconfirmed)return; if(!['image/jpeg','image/png'].includes(file.type)||file.size>Math.min(Number(this.form.getAttribute('data-app-photo-max'))||2097152,2097152)){this.setPhotoState('error','Bitte wähle JPG oder PNG (max. 2 MB).');return;}
+ this.photoBusy=true;this.setPhotoState('uploading','Foto wird hochgeladen …');try{const d=await this.adapter.uploadPhoto(file);this.photo={name:file.name,url:d.S3Url,uploaded:true};this.setPhotoState('ok','Foto gespeichert');}catch(e){this.setPhotoState('error','Das Foto konnte nicht gespeichert werden.');}finally{this.photoBusy=false;this.updateSubmit();}
 };
-App.prototype.removePhoto=async function(){if(!this.loaded||!this.photo||this.photoBusy)return;this.photoBusy=true;try{await this.adapter.removePhoto();this.photo=null;this.setPhotoState('empty','');}catch(e){this.setPhotoState('error','Das Foto konnte nicht entfernt werden.');}finally{this.photoBusy=false;}};
+App.prototype.removePhoto=async function(){if(!this.loaded||!this.photo||this.photoBusy||this.submitting||this.submitted||this.submissionUnconfirmed)return;this.photoBusy=true;try{await this.adapter.removePhoto();this.photo=null;this.setPhotoState('empty','');}catch(e){this.setPhotoState('error','Das Foto konnte nicht entfernt werden.');}finally{this.photoBusy=false;this.updateSubmit();}};
 App.prototype.renderDocs = function () {
 var list = $(this.form, '[data-app-docs-list]'), self = this; if (!list) return;
 list.innerHTML = ''; list.hidden = !this.docs.length;
@@ -489,12 +631,12 @@ void self;
 };
 App.prototype.addDocs = function (files) {
 var self = this;
-if(!this.loaded)return;
+if(!this.loaded||this.submitting||this.submitted||this.submissionUnconfirmed)return;
 Array.prototype.forEach.call(files || [], function (f) {
 if(!['application/pdf','image/jpeg','image/png'].includes(f.type)||!f.size||f.size>10485760){self.banner('Bitte PDF, JPG oder PNG bis 10 MB auswählen.');return;}
     var d = { name: f.name, file: f, status: self.adapter.uploadDocument ? 'uploading' : 'ready' };
 self.docs.push(d);
-if (self.adapter.uploadDocument) self.adapter.uploadDocument(f).then(function (result) { d.uid=result.Uid; d.status = 'uploaded'; delete d.file; self.renderDocs(); }, function () { d.status = 'error'; self.renderDocs(); });
+if (self.adapter.uploadDocument) self.adapter.uploadDocument(f).then(function (result) { d.uid=result.Uid; d.status = 'uploaded'; delete d.file; self.renderDocs(); self.updateSubmit(); }, function () { d.status = 'error'; self.renderDocs(); self.updateSubmit(); });
 });
 this.renderDocs(); this.scheduleSave();
 };
@@ -507,6 +649,7 @@ if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !e.target.closest('[dat
 this.root.addEventListener('click', function (e) {
 var t = e.target.closest('[data-app-action],[data-app-goto],[data-app-add],[data-app-remove],[data-app-photo-remove],[data-app-doc-remove]');
 if (!t || !self.root.contains(t)) return;
+if (self.submitting || self.submitted || self.submissionUnconfirmed) { e.preventDefault(); return; }
 if (t.hasAttribute('data-app-action')) {
 e.preventDefault();
 var a = t.getAttribute('data-app-action');
@@ -542,8 +685,8 @@ if (v && rule && VALIDATORS[rule] && !VALIDATORS[rule](v)) self.setError(t.name,
 });
 document.addEventListener('ms:change', function (e) { if (f.contains(e.target)) { self.scheduleSave(); if (self.step === STEPS) self.updateSubmit(); } });
 window.addEventListener('offline',function(){clearTimeout(self.saveTimer);if(self.dirty)self.setSave('offline');});
-window.addEventListener('online',function(){if(self.loaded&&self.dirty){if(self.pending)self.pending.then(function(){if(self.dirty)self.save(false);});else self.save(false);}});
-window.addEventListener('beforeunload', function (e) { if (self.dirty || self.pending || self.photoBusy || self.docs.some(d=>d.status==='uploading')) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('online',function(){if(self.loaded&&self.dirty&&!self.submitting&&!self.submitted&&!self.submissionUnconfirmed){if(self.pending)self.pending.then(function(){if(self.dirty)self.save(false);});else self.save(false);}});
+window.addEventListener('beforeunload', function (e) { if (!self.submitted && (self.submitting || self.dirty || self.pending || self.photoBusy || self.docs.some(d=>d.status==='uploading'))) { e.preventDefault(); e.returnValue = ''; } });
 };
 App.prototype.init=async function(){
 this.form.hidden=true;this.form.inert=true;
@@ -551,14 +694,22 @@ this.bind();this.setRepeat('quali',1);this.setRepeat('academy',1);this.syncCondi
 try{
 if(!this.adapter||!window.TFMultiselect)throw new Error('Shared modules missing');
 window.TFMultiselect.init(this.form);
+// Application-specific requirements; the shared component remains unchanged.
+window.TFMultiselect.all().forEach(ms=>{
+  if(!this.form.contains(ms.root))return;
+  ms.required=ms.name==='fachrichtungen';
+  $$(ms.root,'[data-ms-required-mark]').forEach(mark=>{mark.hidden=!ms.required;});
+  if(ms.required)ms.el.input.setAttribute('aria-required','true');
+  else ms.el.input.removeAttribute('aria-required');
+});
 var saved=await this.adapter.load();if(!saved||!saved.data)throw new Error('Profile unavailable');
 this.apply(saved.data);this.photo=saved.data.photo||null;this.setPhotoState(this.photo?'ok':'empty','');this.adapter.capture(this.collect());
 this.form.hidden=false;
 this.syncConditional();
 this.step=1;this.furthest=1;
 this.step=this.restoreNavigation();
-this.show(this.step,{silent:true});this.loaded=true;console.info('[TFApplication] v2.2.1 initialized');this.form.inert=false;this.setSave('saved');this.banner('');
-var submit=$(this.form,'[data-app-action="submit"]');if(submit)submit.disabled=true;
+this.show(this.step,{silent:true});this.loaded=true;console.info('[TFApplication] v2.3.0 initialized');this.form.inert=false;this.setSave('saved');this.banner('');
+this.updateSubmit();
 }catch(err){console.error('[TFApplication] load failed',err);this.form.hidden=true;this.form.inert=true;this.setSave('error');var message=document.createElement('p');message.setAttribute('role','alert');message.textContent='Deine Daten konnten nicht geladen werden. Bitte lade die Seite erneut.';this.form.parentNode.insertBefore(message,this.form);}
 $$(this.root,'[data-app-loading]').forEach(function(el){el.hidden=true;});
 };
@@ -643,7 +794,7 @@ normalize(form);
 var app = new App(form);
 form.__tfApp = app;
 window.TFApplication = app;
-app.version='2.2.1';app.instance=app;app.getState=function(){return {loaded:app.loaded,step:app.step,furthest:app.furthest,dirty:app.dirty,saving:!!app.pending,photoBusy:app.photoBusy};};
+app.version='2.3.0';app.instance=app;app.getState=function(){return {loaded:app.loaded,step:app.step,furthest:app.furthest,dirty:app.dirty,saving:!!app.pending,photoBusy:app.photoBusy,submissionConfigured:app.adapter.canSubmit(),submitting:app.submitting,submitted:app.submitted,submissionUnconfirmed:app.submissionUnconfirmed};};
 app.ready = app.init();
 }
 document.addEventListener('submit',function(e){if(e.target.closest('[data-app-root]')){e.preventDefault();e.stopPropagation();var a=window.TFApplication;if(a&&a.loaded){if(a.step===STEPS)a.submit();else a.next();}}},true);
